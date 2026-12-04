@@ -11,6 +11,8 @@ NEC_VINTAGE_INFO_READS = (
     ('device-model', 0x4D, 0x00, bytes.fromhex('10'), 10),
     ('aladin-version', 0x4D, 0x00, bytes.fromhex('13'), 8),
     ('drewrite-a-version', 0x4D, 0x00, bytes.fromhex('14'), 2),
+    ('rom-versions', 0x4D, 0x00, bytes.fromhex('11'), 4),
+    ('internal-versions', 0x4D, 0x00, bytes.fromhex('12'), 10),
 )
 ALL_READS = INFO_READS
 

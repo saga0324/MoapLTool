@@ -108,6 +108,7 @@ python3 MoapLTool.py nec pdtf id-clear --vid VID --pid PID
 
 ```bash
 python3 MoapLTool.py nec version --vid VID --pid PID
+python3 MoapLTool.py nec version --vid VID --pid PID --vintage
 python3 MoapLTool.py panasonic version --vid VID --pid PID
 python3 MoapLTool.py panasonic version --vid VID --pid PID --compare pre --expected-hex VERSION_HEX
 ```

@@ -17,6 +17,21 @@ INFO_READS = (
 from protocol.omf.nv_support import NEC_VINTAGE_INFO_READS, VersionLog, read_once
 from common.cli import require_usb_ids
 
+def vintage_version_fields(name, data):
+    if name == 'rom-versions':
+        return {
+            'rom-version-a': f'{int.from_bytes(data[:2], "little"):04X}',
+            'rom-version-c': f'{int.from_bytes(data[2:4], "little"):04X}',
+        }
+    if name == 'internal-versions':
+        return {
+            'manufacturing-version': '.'.join(f'{value:02X}' for value in data[:2]),
+            'internal-version-a': '.'.join(f'{value:02X}' for value in data[2:6]),
+            'internal-version-c': '.'.join(f'{value:02X}' for value in data[6:10]),
+        }
+    return {}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Read NEC model identity and software rewrite version.')
     parser.add_argument('--vid', type=lambda s: int(s, 0), required=True)
@@ -60,13 +75,16 @@ def main(argv=None):
                 row['ascii_text'] = 'NONE'
                 if row.get('available'):
                     data = bytes.fromhex(row['data_hex'])
-                    if spec[0] == 'drewrite-a-version':
+                    if spec[0] in ('drewrite-a-version', 'rom-versions', 'internal-versions'):
                         text = data.hex().upper()
                         row['available'] = bool(data)
                     else:
                         text = data.decode('ascii', errors='backslashreplace').strip(' \0\r\n\t')
                         row['available'] = bool(text)
                     row['ascii_text'] = text or 'NONE'
+                    fields = vintage_version_fields(spec[0], data)
+                    if fields:
+                        row['fields'] = fields
                 log.result('result.log', result)
                 if not row['ok']:
                     break
@@ -89,7 +107,11 @@ def main(argv=None):
         log.result('result.log', result)
         for row in result['requests']:
             if row['ok']:
-                print_status(f"{row['name']}: {row['ascii_text']}", flush=True)
+                if row.get('fields'):
+                    for name, value in row['fields'].items():
+                        print_status(f'{name}: {value}', flush=True)
+                else:
+                    print_status(f"{row['name']}: {row['ascii_text']}", flush=True)
         if interrupted:
             print_status('Interrupted', file=sys.stderr, flush=True, ok=False)
         elif not result['completed']:

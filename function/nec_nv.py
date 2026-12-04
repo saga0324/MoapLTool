@@ -71,6 +71,12 @@ def parse_reply(frame, body, expected_size, destination):
 
 
 def transact(link, log, body, destination, size, name, *, timeout=10):
+    if (getattr(link.args, "vintage", False) and destination == 0xE4
+            and body[2:4] in (b"\x00\x01", b"\x00\x02")):
+        mode = transact(link, log, bytes((body[0], 0x10, 0x5F, 0)),
+                        0xE0, 1, name + "-sync-ap-mid", timeout=timeout)
+        if mode not in (b"\x00", b"\x01"):
+            raise ValueError("unknown NEC diagnostic mode: " + mode.hex())
     wire = wire_frame(body, da=destination, sa=0xE1, pd=0x40)
     log.save(name + "-request.bin", wire)
     usb.write_bulk(link.dev, link.candidate, wire, link.args.timeout, log, name)
@@ -155,7 +161,7 @@ def main(argv=None):
     if log.save_log and log.root is not None:
         print_status(f'Log directory: {log.root.resolve()}')
     args = SimpleNamespace(vid=a.vid, pid=a.pid, interface=a.interface,
-                           timeout=2500, link_model=0)
+                           timeout=2500, link_model=0, vintage=a.vintage)
     result = {"action": a.action, "bank": a.bank if a.action != "page" else "ap-eeprom-page",
               "vintage": bool(a.vintage),
               "complete": False, "device_write_attempted": False,
