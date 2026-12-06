@@ -15,10 +15,14 @@ PROTECTED_A_PAGES = (0x0001, 0x0002)
 
 
 class Commit(DiagnosticMode):
-    def __init__(self, link, log, result, transact, nv_body, delay, *, vintage=False):
+    def __init__(self, link, log, result, transact, nv_body, delay, *, vintage=False, m1=False, m2=False):
         self.link, self.log, self.result = link, log, result
         self.transact, self.nv_body, self.delay = transact, nv_body, delay
         self.vintage = bool(vintage)
+        self.m1 = bool(m1)
+        self.m2 = bool(m2)
+        if sum((self.vintage, self.m1, self.m2)) > 1:
+            raise ValueError("--m1, --m2 and --vintage are mutually exclusive")
         self.correlation = 0x10
         self.progress = None
         self.owns_mode = False
@@ -48,10 +52,8 @@ class Commit(DiagnosticMode):
     def raw_read(self, bank, offset, length, name):
         mid = self.correlation
         self.correlation = self.correlation % 255 + 1
-        if self.vintage:
-            body = self.nv_body(bank, "read", offset, length, correlation=mid, vintage=True)
-        else:
-            body = self.nv_body(bank, "read", offset, length, correlation=mid)
+        body = self.nv_body(bank, "read", offset, length, correlation=mid,
+                            vintage=self.vintage, m1=self.m1, m2=self.m2)
         time.sleep(self.delay)
         self.synchronized = False
         data = self.transact(self.link, self.log, body,
@@ -162,10 +164,17 @@ class Commit(DiagnosticMode):
         total = 2 * (2 * len(PROTECTED_C_PAGES) + len(HASH_MAIN_PAGES)
                      + len(HASH_BACKUP_PAGES) + 2 * len(PROTECTED_A_PAGES))
         context = (nullcontext() if self.vintage or bank not in ("acpu", "ccpu")
-                   else bar(desc="Hashing", total=total, unit="page"))
+                   else bar(desc="M1 NV" if self.m1 else "M2 NV" if self.m2 else "Hashing",
+                            total=None if self.m1 or self.m2 else total, unit="page"))
         with context as progress:
             self.progress = progress
             try:
+                if self.m1:
+                    from protocol.omf.nec_nor_nv import write_m1
+                    return write_m1(self, bank, offset, data, before)
+                if self.m2:
+                    from protocol.omf.nec_nor_nv import write_m2
+                    return write_m2(self, bank, offset, data, before)
                 if self.vintage:
                     if bank == "ccpu":
                         return self.write_vintage_ccpu(offset, data, before)

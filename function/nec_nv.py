@@ -24,11 +24,17 @@ def integer(value):
     return int(value, 0)
 
 
-def address_payload(bank, offset, length, *, vintage=False):
+def address_payload(bank, offset, length, *, vintage=False, m1=False, m2=False):
+    if sum((vintage, m1, m2)) > 1:
+        raise ValueError("--m1, --m2 and --vintage are mutually exclusive")
     if vintage:
         if bank == "noclear":
             raise ValueError("vintage NEC firmware has no NoClear NV commands (00/03, 00/04)")
         limit = {"acpu": 0x4000, "ccpu": 0x10000}.get(bank)
+    elif m1:
+        limit = {"acpu": 0x6000, "ccpu": 0x4000, "noclear": 0x8EB0}.get(bank)
+    elif m2:
+        limit = {"acpu": 0x6000, "ccpu": 0x8000, "noclear": 0xAE10}.get(bank)
     else:
         limit = {"acpu": 0x9000, "ccpu": 0x8000, "noclear": 0x10000}.get(bank)
     if limit is None:
@@ -38,14 +44,15 @@ def address_payload(bank, offset, length, *, vintage=False):
     return b"\0" + offset.to_bytes(2, "little") + length.to_bytes(2, "little")
 
 
-def nv_body(bank, action, offset, length, data=b"", correlation=1, *, vintage=False):
-    payload = address_payload(bank, offset, length, vintage=vintage)
+def nv_body(bank, action, offset, length, data=b"", correlation=1, *, vintage=False, m1=False, m2=False):
+    payload = address_payload(bank, offset, length, vintage=vintage, m1=m1, m2=m2)
     if action not in ("read", "write") or not 1 <= correlation <= 255:
         raise ValueError("invalid operation/correlation")
     if action == "write" and len(data) != length:
         raise ValueError("write data length mismatch")
     if bank == "acpu":
-        validate_acpu_range(offset, length, write=action == "write", vintage=vintage)
+        validate_acpu_range(offset, length, write=action == "write",
+                            vintage=vintage, m1=m1, m2=m2)
     command = (4 if action == "read" else 3) if bank == "noclear" else (2 if action == "read" else 1)
     return bytes((correlation, 0x10, 0, command)) + payload + data
 
@@ -71,8 +78,8 @@ def parse_reply(frame, body, expected_size, destination):
 
 
 def transact(link, log, body, destination, size, name, *, timeout=10):
-    if (getattr(link.args, "vintage", False) and destination == 0xE4
-            and body[2:4] in (b"\x00\x01", b"\x00\x02")):
+    if (any(getattr(link.args, profile, False) for profile in ("vintage", "m1", "m2"))
+            and destination == 0xE4 and body[2:4] in (b"\x00\x01", b"\x00\x02")):
         mode = transact(link, log, bytes((body[0], 0x10, 0x5F, 0)),
                         0xE0, 1, name + "-sync-ap-mid", timeout=timeout)
         if mode not in (b"\x00", b"\x01"):
@@ -84,12 +91,23 @@ def transact(link, log, body, destination, size, name, *, timeout=10):
     while time.monotonic() < end:
         frame = link.next_frame(max(.001, end - time.monotonic()))
         log.add("nv_response", **frame)
-        data = parse_reply(frame, body, size, destination)
+        try:
+            data = parse_reply(frame, body, size, destination)
+        except ValueError as exc:
+            raise ValueError(f"{name}: {exc}") from exc
         if data is not None:
             log.save(name + "-response.tlpc.bin", bytes.fromhex(frame["tlpc_hex"]))
             log.save(name + ".bin", data)
             return data
     raise TimeoutError("matching NV response timeout")
+
+
+def add_nv_protocol_arguments(parser, *, default=argparse.SUPPRESS):
+    add_nec_vintage_argument(parser, default=default)
+    parser.add_argument("--m1", action="store_true", default=default,
+                        help="use NEC M1 NOR NV protocol (e.g. N703iD-M1)")
+    parser.add_argument("--m2", action="store_true", default=default,
+                        help="use NEC M2 NOR NV protocol (e.g. N-06A-M2)")
 
 
 def main(argv=None):
@@ -103,16 +121,16 @@ def main(argv=None):
     banks = ("acpu", "ccpu", "noclear")
     p.add_argument("--bank", choices=banks, help="NV bank")
     p.add_argument("--no-progress", action="store_true", help="disable progress bar")
-    add_nec_vintage_argument(p, default=False)
+    add_nv_protocol_arguments(p, default=False)
     sub = p.add_subparsers(dest="action", required=True)
     page = sub.add_parser("page", help="Read a physical AP EEPROM page")
-    add_nec_vintage_argument(page)
+    add_nv_protocol_arguments(page)
     page.add_argument("page", type=integer)
     for name in ("read", "write"):
         q = sub.add_parser(name, help=('Read NV bytes' if name == 'read' else 'Write and verify NV bytes'))
         q.add_argument("--bank", choices=banks, default=argparse.SUPPRESS,
                        help="NV bank")
-        add_nec_vintage_argument(q)
+        add_nv_protocol_arguments(q)
         q.add_argument("offset", type=integer)
         if name == "read":
             q.add_argument("length", type=integer)
@@ -121,6 +139,8 @@ def main(argv=None):
             q.add_argument("--yes", action="store_true", required=True,
                            help="confirm NV write")
     a = p.parse_args(argv)
+    if sum((a.m1, a.m2, a.vintage)) > 1:
+        p.error("--m1, --m2 and --vintage are mutually exclusive")
     if a.action in ("read", "write") and a.bank is None:
         p.error("read/write require explicit --bank acpu|ccpu|noclear")
     if a.action == "page" and a.bank is not None:
@@ -131,9 +151,16 @@ def main(argv=None):
     data = b""
     try:
         if a.action == "page":
-            page_limit = VINTAGE_PAGE_LIMIT if a.vintage else 0x10000
-            if not 0 <= a.page < page_limit:
-                raise ValueError(f"page outside 0..{page_limit - 1:#x}")
+            if a.m1:
+                if not (0 <= a.page < 0x600 or 0x1000 <= a.page < 0x1400):
+                    raise ValueError("M1 page must be 0x0000..0x05FF or 0x1000..0x13FF")
+            elif a.m2:
+                if not (0 <= a.page < 0x600 or 0x1000 <= a.page < 0x1800):
+                    raise ValueError("M2 page must be 0x0000..0x05FF or 0x1000..0x17FF")
+            else:
+                page_limit = VINTAGE_PAGE_LIMIT if a.vintage else 0x10000
+                if not 0 <= a.page < page_limit:
+                    raise ValueError(f"page outside 0..{page_limit - 1:#x}")
             body, size, destination = b"\x01\x10\x41\x02" + a.page.to_bytes(2, "little"), 16, 0xE0
         else:
             if a.action == "write":
@@ -141,8 +168,10 @@ def main(argv=None):
                     raise ValueError("write requires --yes")
                 data = bytes.fromhex(a.hex_data)
                 a.length = len(data)
-                nv_body(a.bank, "write", a.offset, a.length, data, vintage=a.vintage)
-            body = nv_body(a.bank, "read", a.offset, a.length, vintage=a.vintage)
+                nv_body(a.bank, "write", a.offset, a.length, data,
+                        vintage=a.vintage, m1=a.m1, m2=a.m2)
+            body = nv_body(a.bank, "read", a.offset, a.length,
+                           vintage=a.vintage, m1=a.m1, m2=a.m2)
             size, destination = a.length, (0xE4 if a.bank == "ccpu" else 0xE0)
     except ValueError as exc:
         p.error(str(exc))
@@ -161,9 +190,12 @@ def main(argv=None):
     if log.save_log and log.root is not None:
         print_status(f'Log directory: {log.root.resolve()}')
     args = SimpleNamespace(vid=a.vid, pid=a.pid, interface=a.interface,
-                           timeout=2500, link_model=0, vintage=a.vintage)
+                           timeout=2500, link_model=0, vintage=a.vintage,
+                           m1=a.m1, m2=a.m2)
     result = {"action": a.action, "bank": a.bank if a.action != "page" else "ap-eeprom-page",
               "vintage": bool(a.vintage),
+              "m1": bool(a.m1),
+              "m2": bool(a.m2),
               "complete": False, "device_write_attempted": False,
               "device_write_acknowledged": False}
     code = 1
@@ -181,7 +213,8 @@ def main(argv=None):
             if a.action == "write":
                 log.save("target.bin", data)
                 try:
-                    Commit(link, log, result, transact, nv_body, a.delay, vintage=a.vintage).write(
+                    Commit(link, log, result, transact, nv_body, a.delay,
+                           vintage=a.vintage, m1=a.m1, m2=a.m2).write(
                         a.bank, a.offset, data, before)
                 finally:
                     if console_hex and 'readback_hex' in result:

@@ -35,6 +35,7 @@ python3 MoapLTool.py <vendor> <tool> <action> --help
 * **`VENDOR`**: Specify `nec` or `panasonic`.
 * **Device/Model Selection (Case-Sensitive)**: CP and backup/restore/archive operations require an explicit, case-sensitive `--device` or `--model` (for example, `N01G` or `DOCOMO/P01H/n`).
 * **Vintage Mode**: Pass `--vintage` explicitly for vintage models like the 901i Series.
+* **NEC NOR NV Mode**: Pass `--m1` (e.g. N703iD-M1) or `--m2` (e.g. N-06A-M2) with `nec nv` (`--m1`, `--m2`, and `--vintage` are mutually exclusive).
 
 ### 3. Common USB Flags
 Common flags across USB commands include:
@@ -121,10 +122,18 @@ python3 MoapLTool.py panasonic version --vid VID --pid PID --compare pre --expec
 * **Panasonic NV**: `--bank acpu|ccpu|noclear` is required for `read`, `dump`, and `write`.
 
 ```bash
-# NEC NV
+# NEC OMAP NV
 python3 MoapLTool.py nec nv --vid VID --pid PID read --bank acpu OFFSET LENGTH
 python3 MoapLTool.py nec nv --vid VID --pid PID page PAGE_NUMBER
 python3 MoapLTool.py nec nv --vid VID --pid PID write --bank ccpu OFFSET HEX_BYTES --yes
+
+# NEC M1 / M2 NOR NV
+python3 MoapLTool.py nec nv --vid VID --pid PID --m1 read --bank ccpu OFFSET LENGTH
+python3 MoapLTool.py nec nv --vid VID --pid PID --m1 write --bank ccpu OFFSET HEX_BYTES --yes
+python3 MoapLTool.py nec nv --vid VID --pid PID --m1 page PAGE_NUMBER
+python3 MoapLTool.py nec nv --vid VID --pid PID --m2 read --bank ccpu OFFSET LENGTH
+python3 MoapLTool.py nec nv --vid VID --pid PID --m2 write --bank ccpu OFFSET HEX_BYTES --yes
+python3 MoapLTool.py nec nv --vid VID --pid PID --m2 page PAGE_NUMBER
 
 # Panasonic NV
 python3 MoapLTool.py panasonic nv --vid VID --pid PID --bank ccpu read OFFSET LENGTH

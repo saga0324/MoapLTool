@@ -1,19 +1,21 @@
 from crypto.misty1 import FormatError
 
 ACPU_LIMIT = 0x9000
+NOR_ACPU_LIMIT = 0x6000
 VINTAGE_ACPU_LIMIT = 0x4000
 MAX_FRAGMENT = 0x100
 MANAGED_RANGES = ((0x5C00, 0x5C30), (0x8000, 0x80A0), (0x8E00, 0x8E50))
+M2_MANAGED_RANGES = ((0x5C00, 0x5C20),)
 
 
-def validate_acpu_range(offset, length, *, write=False, vintage=False):
-    limit = VINTAGE_ACPU_LIMIT if vintage else ACPU_LIMIT
+def validate_acpu_range(offset, length, *, write=False, vintage=False, m1=False, m2=False):
+    limit = NOR_ACPU_LIMIT if (m1 or m2) else VINTAGE_ACPU_LIMIT if vintage else ACPU_LIMIT
     if (type(offset) is not int or type(length) is not int or
             not 0 <= offset < offset + length <= limit or
             not 1 <= length <= MAX_FRAGMENT):
         raise ValueError(f"ACPU raw range must fit 0x0000..{limit - 1:#06x} and 1..256 bytes")
-    if write and not vintage and any(offset < end and start < offset + length
-                                     for start, end in MANAGED_RANGES):
+    managed = () if (vintage or m1) else M2_MANAGED_RANGES if m2 else MANAGED_RANGES
+    if write and any(offset < end and start < offset + length for start, end in managed):
         raise ValueError("ACPU write overlaps device-managed hash/backup bytes")
 
 
