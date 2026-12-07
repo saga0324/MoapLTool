@@ -35,7 +35,7 @@ python3 MoapLTool.py <vendor> <tool> <action> --help
 * **`VENDOR`**: Specify `nec` or `panasonic`.
 * **Device/Model Selection (Case-Sensitive)**: CP and backup/restore/archive operations require an explicit, case-sensitive `--device` or `--model` (for example, `N01G` or `DOCOMO/P01H/n`).
 * **Vintage Mode**: Pass `--vintage` explicitly for vintage models like the 901i Series.
-* **NEC NOR NV Mode**: Pass `--m1` (e.g. N703iD-M1) or `--m2` (e.g. N-06A-M2) with `nec nv` (`--m1`, `--m2`, and `--vintage` are mutually exclusive).
+* **NV Write for NEC Platform**: Pass `--m1` (e.g. N703iD) or `--m2` (e.g. N-06A) with `nec nv` (`--m1`, `--m2`, and `--vintage` are mutually exclusive).
 
 ### 3. Common USB Flags
 Common flags across USB commands include:
@@ -58,6 +58,8 @@ python3 MoapLTool.py VENDOR pdtf unpack backups/phone.capture --device MODEL --o
 python3 MoapLTool.py VENDOR pdtf prepare-restore backups/phone --device MODEL --output plans/phone
 python3 MoapLTool.py VENDOR pdtf restore plans/phone --device MODEL --vid VID --pid PID --yes
 ```
+
+For NEC PDTF, `--pacing {auto,balanced,fast,conservative}` controls fragment size and USB burst pacing.
 
 **Directory Layout & In-Place Editing** (edit files directly in the backup directory and re-run `prepare-restore`; **there is no separate `build` step**):
 * **NEC Backups**: Expose editable `bss.bin`, `eeprom.bin`, `home.tar`, `data.tar`, and (on 5-object handsets) `contents3.tar`.

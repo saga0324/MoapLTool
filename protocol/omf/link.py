@@ -12,7 +12,8 @@ from crypto.nec_cp import FormatError
 def wire_frame(body, da=255, sa=254, pd=109):
     if len(body)>65535:raise FormatError('wire body exceeds 16-bit length')
     raw=bytes((da,sa,pd))+len(body).to_bytes(2,'little')+body
-    return b'\xff'+b''.join(bytes((253,x-16)) if x>=253 else bytes((x,)) for x in raw)+b'\xfe'
+    escaped=raw.replace(b'\xfd',b'\xfd\xed').replace(b'\xfe',b'\xfd\xee').replace(b'\xff',b'\xfd\xef')
+    return b'\xff'+escaped+b'\xfe'
 
 
 def matching_devices(args,backend):

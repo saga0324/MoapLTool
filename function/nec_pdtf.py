@@ -42,7 +42,7 @@ def parser_for_tool():
     p=command('unpack','Unpack a CP capture into tar archives');p.add_argument('capture');output(p);p.add_argument('--id',default=None,help='Transfer ID (default: manifest value)')
     p=command('inspect','Validate backup objects and hashes');p.add_argument('backup')
     p=command('prepare-restore','Build a restore plan from the edited backup');p.add_argument('backup');output(p)
-    p=command('restore','Restore a plan to the device');p.add_argument('plan');output(p,False);p.add_argument('--yes',dest='apply',action='store_true',required=True,help='Confirm device write')
+    p=command('restore','Restore a plan to the device');p.add_argument('plan');output(p,False);p.add_argument('--yes',dest='apply',action='store_true',required=True,help='Confirm device write');p.add_argument('--pacing',choices=('auto','balanced','fast','conservative'),default='auto',help='Restore fragment pacing profile (default: auto)')
     for name in ('cpsdecode','cpsencode'):
         p=command(name,'Decode a local CP file' if name=='cpsdecode' else 'Encode a local CP file');p.add_argument('input');output(p);p.add_argument('--id',default=DEFAULT_ID,help='Transfer ID (default: KEITAIWORLD)')
     for name in ('encrypt','decrypt'):

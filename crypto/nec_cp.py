@@ -48,6 +48,9 @@ def wrapping_key(device, identity, index, *, profile=NEC):
 
 
 def segmented(data, key, iv, decrypt=False, plain_size=None):
+    if len(iv) != 8:
+        raise FormatError('CBC requires an 8-byte IV and complete 8-byte blocks')
+    view = memoryview(data)
     if decrypt:
         if not data or len(data)%8:
             raise FormatError('invalid ciphertext length')
@@ -56,8 +59,8 @@ def segmented(data, key, iv, decrypt=False, plain_size=None):
         out = bytearray()
         cipher = Misty1(key)
         for off in range(0, split, 1024):
-            out.extend(cbc(data[off:off+1024], cipher, iv, True))
-        tail = cbc(data[split:], cipher, iv, True)
+            out.extend(cipher.cbc_decrypt(view[off:off+1024], iv))
+        tail = cipher.cbc_decrypt(view[split:], iv)
         n = tail[-1]
         if not 1<=n<=8 or tail[-n:]!=bytes([n])*n:
             raise FormatError('CP content padding failed (ID/key or damaged ciphertext)')
@@ -68,10 +71,10 @@ def segmented(data, key, iv, decrypt=False, plain_size=None):
     cipher = Misty1(key)
     out = bytearray()
     for off in range(0,split,1024):
-        out.extend(cbc(data[off:off+1024],cipher,iv))
+        out.extend(cipher.cbc_encrypt(view[off:off+1024],iv))
     tail=data[split:]
     n=8-len(tail)%8
-    out.extend(cbc(tail+bytes([n])*n,cipher,iv))
+    out.extend(cipher.cbc_encrypt(tail+bytes([n])*n,iv))
     return bytes(out)
 
 

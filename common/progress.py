@@ -29,6 +29,7 @@ class TransferProgress:
         self.current = bar(total=0, desc='Current CP', unit='B', unit_scale=True,
                            unit_divisor=1024, position=1, leave=False)
         self.completed = 0
+        self.total_bytes = 0
         self.closed = False
 
     def start(self, number, size):
@@ -37,6 +38,7 @@ class TransferProgress:
         self.current.set_postfix_str('transferring', refresh=False)
 
     def advance(self, size):
+        self.total_bytes += size
         self.current.update(size)
 
     def waiting(self):
@@ -44,8 +46,10 @@ class TransferProgress:
 
     def confirm(self):
         self.completed += 1
+        if self.confirmed.total is None:
+            self.confirmed.set_postfix_str(f'{self.total_bytes / (1024 * 1024):.2f} MiB', refresh=False)
         self.confirmed.update(1)
-        self.current.set_postfix_str('confirmed', refresh=False)
+        self.current.set_postfix_str('confirmed', refresh=True)
 
     def event(self, event, fields):
         if event == 'export_length' and fields.get('valid'):

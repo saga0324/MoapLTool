@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import ctypes.util
 import hashlib
+import queue
 import struct
 import sys
+import threading
 import time
 from typing import Any
 
@@ -137,14 +139,16 @@ def parse_descriptors(raw: bytes) -> dict[str, Any]:
         ints = [e["endpoint"] for e in info["endpoints"] if e["transfer"] == "interrupt" and e["endpoint"] & 0x80]
         data = interfaces.get(f"{data_iface}:0", {})
         data_eps = data.get("endpoints", []) if data.get("class") == 0x0A else []
-        bulk_ins = [e["endpoint"] for e in data_eps if e["transfer"] == "bulk" and e["endpoint"] & 0x80]
-        bulk_outs = [e["endpoint"] for e in data_eps if e["transfer"] == "bulk" and not e["endpoint"] & 0x80]
-        bulk_in = bulk_ins[0] if len(bulk_ins) == 1 else None
-        bulk_out = bulk_outs[0] if len(bulk_outs) == 1 else None
+        bulk_in_eps = [e for e in data_eps if e["transfer"] == "bulk" and e["endpoint"] & 0x80]
+        bulk_out_eps = [e for e in data_eps if e["transfer"] == "bulk" and not e["endpoint"] & 0x80]
+        bulk_in = bulk_in_eps[0]["endpoint"] if len(bulk_in_eps) == 1 else None
+        bulk_out = bulk_out_eps[0]["endpoint"] if len(bulk_out_eps) == 1 else None
+        bulk_out_mps = bulk_out_eps[0]["max_packet"] if len(bulk_out_eps) == 1 else None
         candidates.append({"control_interface": number, "data_interface": data_iface,
                            "pairing": pairing, "capabilities": capabilities,
                            "interrupt_in": ints[0] if len(ints) == 1 else None,
-                           "bulk_in": bulk_in, "bulk_out": bulk_out})
+                           "bulk_in": bulk_in, "bulk_out": bulk_out,
+                           "bulk_out_mps": bulk_out_mps})
     return {"configuration_value": raw[5], "descriptors": rows,
             "interfaces": interfaces, "candidates": candidates}
 
@@ -216,7 +220,8 @@ def read_endpoint(dev, log, endpoint, size, timeout, label):
                 errno=getattr(e, "errno", None), libusb_code=getattr(e, "backend_error_code", None))
         raise
     log.append(f"ep-{endpoint:02x}-in.bin", raw)
-    log.add("endpoint_read", label=label, endpoint=endpoint, raw_hex=raw.hex())
+    if getattr(log, "save_log", True) or getattr(log, "verbose", False):
+        log.add("endpoint_read", label=label, endpoint=endpoint, raw_hex=raw.hex())
     return raw
 
 
@@ -248,15 +253,67 @@ def drain_notifications(dev, endpoint, log):
 
 
 class WireDecoder:
-    def __init__(self, max_body: int = 65535):
+    def __init__(self, max_body: int = 65535, include_hex: bool = True):
         self.buf = bytearray()
         self.active = False
         self.escaped = False
         self.max_body = max_body
+        self.include_hex = include_hex
         self.frames: list[dict[str, Any]] = []
         self.errors: list[str] = []
 
-    def feed(self, chunk: bytes) -> list[dict[str, Any]]:
+    def _unescape_frame(self, raw: bytes) -> bytes | None:
+        if b"\xfd" not in raw:
+            return raw
+        parts = raw.split(b"\xfd")
+        out = [parts[0]]
+        last = len(parts) - 1
+        for idx in range(1, len(parts)):
+            part = parts[idx]
+            if not part:
+                bad = 0xFE if idx == last else 0xFD
+                self.errors.append(f"invalid escape FD {bad:02X}")
+                return None
+            code = part[0]
+            if code not in (0xED, 0xEE, 0xEF):
+                self.errors.append(f"invalid escape FD {code:02X}")
+                return None
+            out.append(bytes((code + 16,)))
+            if len(part) > 1:
+                out.append(part[1:])
+        return b"".join(out)
+
+    def _emit_frame(self, unescaped: bytes) -> None:
+        if len(unescaped) > self.max_body + 5:
+            self.errors.append("wire buffer limit exceeded")
+            return
+        if len(unescaped) < 5:
+            self.errors.append("short wire header")
+            return
+        body_len = int.from_bytes(unescaped[3:5], "little")
+        body = unescaped[5:]
+        swapped = False
+        if body_len != len(body) and int.from_bytes(unescaped[3:5], "big") == len(body):
+            body_len = len(body)
+            swapped = True
+        if body_len == len(body) and body_len <= self.max_body:
+            frame: dict[str, Any] = {
+                "da": unescaped[0],
+                "sa": unescaped[1],
+                "pd": unescaped[2],
+                "body_length": body_len,
+                "length_endian": "big" if swapped else "little",
+            }
+            if self.include_hex:
+                frame["body_hex"] = body.hex()
+                frame["tlpc_hex"] = (unescaped[:3] + b"\0" + struct.pack("<I", body_len) + body).hex()
+            else:
+                frame["body"] = body
+            self.frames.append(frame)
+        else:
+            self.errors.append(f"body length mismatch/limit: declared {body_len}, received {len(body)}")
+
+    def _feed_slow(self, chunk: bytes) -> None:
         for v in chunk:
             if not self.active:
                 if v == 0xFF:
@@ -285,22 +342,7 @@ class WireDecoder:
                 self.active = True
                 continue
             if v == 0xFE:
-                if len(self.buf) >= 5:
-                    body_len = int.from_bytes(self.buf[3:5], "little")
-                    body = bytes(self.buf[5:])
-                    swapped = False
-                    if body_len != len(body) and int.from_bytes(self.buf[3:5], "big") == len(body):
-                        body_len = len(body)
-                        swapped = True
-                    if body_len == len(body) and body_len <= self.max_body:
-                        frame = {"da": self.buf[0], "sa": self.buf[1], "pd": self.buf[2],
-                                 "body_length": body_len, "body_hex": body.hex(), "length_endian": "big" if swapped else "little",
-                                 "tlpc_hex": (bytes(self.buf[:3]) + b"\0" + struct.pack("<I", body_len) + body).hex()}
-                        self.frames.append(frame)
-                    else:
-                        self.errors.append(f"body length mismatch/limit: declared {body_len}, received {len(body)}")
-                else:
-                    self.errors.append("short wire header")
+                self._emit_frame(bytes(self.buf))
                 self.buf.clear()
                 self.escaped = False
                 self.active = False
@@ -310,23 +352,82 @@ class WireDecoder:
                 self.errors.append("wire buffer limit exceeded")
                 self.buf.clear()
                 self.active = False
+
+    def feed(self, chunk: bytes) -> list[dict[str, Any]]:
+        if self.escaped:
+            # Handle legacy mid-escape state cleanly by feeding until frame boundary or chunk end
+            self._feed_slow(chunk)
+            out, self.frames = self.frames, []
+            return out
+        pos = 0
+        n = len(chunk)
+        while pos < n:
+            if not self.active:
+                ff = chunk.find(0xFF, pos)
+                if ff == -1:
+                    break
+                self.active = True
+                self.escaped = False
+                self.buf.clear()
+                pos = ff + 1
+                continue
+            fe = chunk.find(0xFE, pos)
+            ff = chunk.find(0xFF, pos)
+            if ff != -1 and (fe == -1 or ff < fe):
+                seg = chunk[pos : ff + 1]
+                if self.buf or b"\xfd" in seg:
+                    saved = bytes(self.buf)
+                    self.buf.clear()
+                    self._feed_slow(saved + seg)
+                else:
+                    self.errors.append("unexpected FF; resynchronized")
+                    self.buf.clear()
+                    self.active = True
+                pos = ff + 1
+                continue
+            if fe != -1:
+                raw_frame = (bytes(self.buf) + chunk[pos:fe]) if self.buf else chunk[pos:fe]
+                self.buf.clear()
+                self.active = False
+                self.escaped = False
+                pos = fe + 1
+                unescaped = self._unescape_frame(raw_frame)
+                if unescaped is not None:
+                    self._emit_frame(unescaped)
+                continue
+            self.buf.extend(chunk[pos:])
+            if len(self.buf) > 2 * (self.max_body + 5):
+                self.errors.append("wire buffer limit exceeded")
+                self.buf.clear()
+                self.active = False
+            break
         out, self.frames = self.frames, []
         return out
 
 
+def _frame_body(frame: dict[str, Any]) -> bytes:
+    return frame["body"] if "body" in frame else bytes.fromhex(frame["body_hex"])
+
+
 def framed_omf_command(body: bytes) -> bytes:
-    logical = bytes([0xE0, 0xE1, 0x40]) + b"\0" + struct.pack("<I", len(body)) + body
-    out = bytearray([0xFF])
-    for v in logical[:3] + struct.pack("<H", len(body)) + logical[8:]:
-        out.extend((0xFD, {0xFD: 0xED, 0xFE: 0xEE, 0xFF: 0xEF}[v]) if v in (0xFD, 0xFE, 0xFF) else (v,))
-    out.append(0xFE)
-    return bytes(out)
+    if len(body) > 65535:
+        raise OMFTransportError("OMF body exceeds 16-bit length")
+    raw = bytes((0xE0, 0xE1, 0x40)) + struct.pack("<H", len(body)) + body
+    escaped = (
+        raw.replace(b"\xfd", b"\xfd\xed")
+           .replace(b"\xfe", b"\xfd\xee")
+           .replace(b"\xff", b"\xfd\xef")
+    )
+    return b"\xff" + escaped + b"\xfe"
 
 
 def write_bulk(dev, candidate, raw, timeout, log, purpose):
-    log.add("bulk_write", endpoint=candidate["bulk_out"], wire_hex=raw.hex(), purpose=purpose)
+    should_log = getattr(log, "save_log", True) or getattr(log, "verbose", False)
+    if should_log:
+        log.add("bulk_write", endpoint=candidate["bulk_out"], wire_hex=raw.hex(), purpose=purpose)
     count = dev.write(candidate["bulk_out"], raw, timeout=timeout)
-    log.add("bulk_write_complete", written=count, purpose=purpose)
+    if should_log:
+        log.add("bulk_write_complete", written=count, purpose=purpose)
     if count != len(raw):
         raise OMFTransportError(f"short {purpose} write {count}/{len(raw)}")
 
@@ -344,7 +445,7 @@ class CPReceiver:
     def handle(self, frame):
         if (frame["da"], frame["sa"], frame["pd"]) != (0xE1, 0xE0, 0x40):
             return
-        body = bytes.fromhex(frame["body_hex"])
+        body = _frame_body(frame)
         if len(body) < 4 or body[1] != 0x10:
             return
         cor, _, group, cmd = body[:4]
@@ -365,6 +466,7 @@ class CPReceiver:
                 raise OMFTransportError(f"invalid CP length {self.size}")
             self.data.clear()
             self.fragments = 0
+            self.log.add("export_length", valid=True, length=self.size)
             write_bulk(self.dev, self.candidate, framed_omf_command(bytes([cor, 0x10, 0xFE, 9, 0, 0])),
                        self.args.timeout, self.log, "FE/09 accept CP length")
         elif cmd == 0x0B:
@@ -410,14 +512,45 @@ def receive_cp(dev, candidate, args, log, result, decoder):
     result.setdefault("bulk_bytes", 0)
     result.setdefault("frame_count", 0)
     result["whole_export_complete"] = False
+    should_log = getattr(log, "save_log", True) or getattr(log, "verbose", False)
+    prev_include_hex = getattr(decoder, "include_hex", True)
+    decoder.include_hex = should_log
+    incoming: queue.Queue[bytes | BaseException] = queue.Queue(maxsize=64)
+    stop = threading.Event()
+
+    def reader_loop():
+        try:
+            while not stop.is_set():
+                raw = read_endpoint(dev, log, candidate["bulk_in"], 65536, 100, "cp-capture")
+                if not raw:
+                    continue
+                while not stop.is_set():
+                    try:
+                        incoming.put(raw, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as err:
+            while not stop.is_set():
+                try:
+                    incoming.put(err, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    reader = threading.Thread(target=reader_loop, name="nec-cp-usb-reader", daemon=True)
+    reader.start()
     deadline = time.monotonic() + args.export_timeout
     try:
         while time.monotonic() < deadline:
-            raw = read_endpoint(dev, log, candidate["bulk_in"], 16384, 500, "cp-capture")
-            if not raw:
+            try:
+                item = incoming.get(timeout=min(0.25, max(0.001, deadline - time.monotonic())))
+            except queue.Empty:
                 continue
-            result["bulk_bytes"] += len(raw)
-            for frame in decoder.feed(raw):
+            if isinstance(item, BaseException):
+                raise item
+            result["bulk_bytes"] += len(item)
+            for frame in decoder.feed(item):
                 observe_frame(frame, log, result)
                 receiver.handle(frame)
             if decoder.errors:
@@ -426,15 +559,41 @@ def receive_cp(dev, candidate, args, log, result, decoder):
                 return
         raise OMFTransportError("CP capture deadline reached")
     finally:
+        stop.set()
+        while True:
+            try:
+                incoming.get_nowait()
+            except queue.Empty:
+                break
+        reader.join(timeout=2)
+        decoder.include_hex = prev_include_hex
         if receiver.data:
             log.save(f"cp-{len(receiver.volumes)+1:04d}.partial", bytes(receiver.data))
 
 
 def observe_frame(frame, log, result):
     result["frame_count"] += 1
-    if (frame["da"], frame["sa"], frame["pd"]) == (0xE1, 0xE0, 0x40):
-        body = bytes.fromhex(frame["body_hex"])
-        if len(body) >= 4:
+    should_log = getattr(log, "save_log", True) or getattr(log, "verbose", False)
+    if should_log:
+        body = _frame_body(frame)
+        if len(body) >= 4 and (frame["da"], frame["sa"], frame["pd"]) == (0xE1, 0xE0, 0x40):
             log.add("omf_message", correlation=body[0], route=body[1],
                     group=body[2], command=body[3], payload_hex=body[4:].hex())
-    log.add("wire_frame", **frame)
+        if "body_hex" in frame:
+            log.add("wire_frame", **frame)
+        else:
+            wire = {
+                "da": frame["da"],
+                "sa": frame["sa"],
+                "pd": frame["pd"],
+                "body_length": frame["body_length"],
+                "body_hex": body.hex(),
+                "length_endian": frame["length_endian"],
+                "tlpc_hex": (bytes((frame["da"], frame["sa"], frame["pd"], 0))
+                             + struct.pack("<I", frame["body_length"]) + body).hex(),
+            }
+            log.add("wire_frame", **wire)
+    elif getattr(log, "progress", None) is not None and (frame["da"], frame["sa"], frame["pd"]) == (0xE1, 0xE0, 0x40):
+        body = _frame_body(frame)
+        if len(body) >= 4 and body[2] == 126 and body[3] == 11:
+            log.progress.advance(len(body) - 4)

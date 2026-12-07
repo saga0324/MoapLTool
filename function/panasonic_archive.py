@@ -6,6 +6,7 @@ from crypto.nec_cp import FormatError, cps_decode, cps_encode
 from crypto.profiles import panasonic_profile, require_protocol
 from crypto.models import DEFAULT_ID, device_name
 from common.progress import track, bar
+from common.parallel import ordered_map
 
 import hashlib
 def digest(data):return hashlib.sha256(data).hexdigest()
@@ -112,6 +113,53 @@ def publish(root,records,end,device,identity,source,*,vintage=False):
     write_metadata(root/'backup.json',m);return m
 
 
+def _unpack_dtm_record(task):
+    source_str, output_str, index, row, identity, model, vintage = task
+    source, output = Path(source_str), Path(output_str)
+    profile = panasonic_profile(vintage)
+    meta = cps_decode(checked_file(source, row['metadata_cp']), identity, model, profile=profile)
+    parsed = parse_metadata(meta, vintage=vintage)
+    data = cps_decode(checked_file(source, row['content_cp']), identity, model, profile=profile) if row.get('content_cp') else b''
+    if sum(data) & 65535 != row['checksum']:
+        raise FormatError('DTM checksum mismatch')
+    return len(data), {**parsed, 'total': row['total'], 'checksum': row['checksum'],
+                       'metadata': save_blob(output, f'records/{index:06d}.meta', meta),
+                       'content': save_blob(output, f'records/{index:06d}.bin', data) if data else None}
+
+
+def _encode_dtm_record(task):
+    output_str, index, meta, data, size, checksum, identity, model, vintage = task
+    output = Path(output_str)
+    profile = panasonic_profile(vintage)
+    args = {'profile': profile}
+    cp = cps_encode(meta, identity, model, **args)
+    if cps_decode(cp, identity, model, **args) != meta:
+        raise FormatError('DTM metadata CP roundtrip failed')
+    body = cps_encode(data, identity, model, **args) if data else None
+    if body and cps_decode(body, identity, model, **args) != data:
+        raise FormatError('DTM CP roundtrip failed')
+    row = {'total': size, 'checksum': checksum,
+           'metadata_cp': save_blob(output, f'cp/{index:06d}.meta.cp', cp),
+           'content_cp': save_blob(output, f'cp/{index:06d}.data.cp', body) if body else None}
+    layout_row = {**parse_metadata(meta, vintage=vintage), 'total': size, 'checksum': checksum,
+                  'content': {'size': len(data)} if data else None}
+    return row, len(data), layout_row
+
+
+def _preflight_dtm_record(task):
+    root_str, row, pdtf_id, dev_name, vintage = task
+    root = Path(root_str)
+    profile = panasonic_profile(vintage)
+    meta = cps_decode(checked_file(root, row['metadata_cp']), pdtf_id, dev_name, profile=profile)
+    parsed = parse_metadata(meta, vintage=vintage)
+    data = cps_decode(checked_file(root, row['content_cp']), pdtf_id, dev_name, profile=profile) if row.get('content_cp') else b''
+    if sum(data) & 65535 != row['checksum']:
+        raise FormatError('restore checksum mismatch')
+    layout_row = {**parsed, 'total': row['total'], 'checksum': row['checksum'],
+                  'content': {'size': len(data)} if data else None}
+    return len(data), layout_row
+
+
 def unpack_capture(source,output,identity=None,device=None,*,vintage=False):
     model=device_name(device)
     profile=panasonic_profile(vintage)
@@ -123,18 +171,13 @@ def unpack_capture(source,output,identity=None,device=None,*,vintage=False):
     if any((output/name).exists() or (output/name).is_symlink()
            for name in ('backup.json','records','files','end.meta','eeprom.bin','no_clear_bss.bin')):
         raise FormatError('output already contains backup data; choose a new directory')
-    output.mkdir(parents=True,exist_ok=True)
+    output.mkdir(parents=True,exist_ok=True);(output/'records').mkdir(parents=True,exist_ok=True)
     invalidate_metadata(output/'backup.json')
     total=0
-    for index,row in enumerate(track(m['records'],desc='DTM unpack',unit='record')):
-        meta=cps_decode(checked_file(source,row['metadata_cp']),identity,model,profile=profile)
-        parsed=parse_metadata(meta,vintage=vintage)
-        data=cps_decode(checked_file(source,row['content_cp']),identity,model,profile=profile) if row.get('content_cp') else b''
-        if sum(data)&65535!=row['checksum']:raise FormatError('DTM checksum mismatch')
-        total+=len(data)
-        records.append({**parsed,'total':row['total'],'checksum':row['checksum'],
-                        'metadata':save_blob(output,f'records/{index:06d}.meta',meta),
-                        'content':save_blob(output,f'records/{index:06d}.bin',data) if data else None})
+    tasks=((str(source),str(output),index,row,identity,model,vintage) for index,row in enumerate(m['records']))
+    for data_len,rec in track(ordered_map(_unpack_dtm_record,tasks),total=len(m['records']),desc='DTM unpack',unit='record'):
+        total+=data_len
+        records.append(rec)
     end=cps_decode(checked_file(source,m['end_cp']),identity,model,profile=profile)
     if end!=metadata(b'END_OF_DATA',b'',total,vintage=vintage) or total!=m['plain_bytes']:raise FormatError('capture END_OF_DATA/total mismatch')
     return publish(output,records,end,model,identity,'Panasonic DTM capture',vintage=vintage)
@@ -164,20 +207,14 @@ def prepare_restore(root,output,identity=DEFAULT_ID,device=None,*,vintage=False)
     root=Path(root);output=Path(output)
     if root.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(root.resolve()):
         raise FormatError('backup and plan output must not overlap')
-    output.mkdir(parents=True,exist_ok=True);invalidate_metadata(output/'restore.json');rows=[];total=0;layout=[]
+    output.mkdir(parents=True,exist_ok=True);(output/'cp').mkdir(parents=True,exist_ok=True);invalidate_metadata(output/'restore.json');rows=[];total=0;layout=[]
+    tasks=((str(output),index,meta,data,size,checksum,identity,model,vintage)
+           for index,(meta,data,size,checksum) in enumerate(restore_records(root,m,vintage=vintage)))
     with bar(desc='DTM encode',unit='record') as progress:
-        for index,(meta,data,size,checksum) in enumerate(restore_records(root,m,vintage=vintage)):
-            args={'profile':profile}
-            cp=cps_encode(meta,identity,model,**args)
-            if cps_decode(cp,identity,model,**args)!=meta:raise FormatError('DTM metadata CP roundtrip failed')
-            body=cps_encode(data,identity,model,**args) if data else None
-            if body and cps_decode(body,identity,model,**args)!=data:raise FormatError('DTM CP roundtrip failed')
-            rows.append({'total':size,'checksum':checksum,
-                         'metadata_cp':save_blob(output,f'cp/{index:06d}.meta.cp',cp),
-                         'content_cp':save_blob(output,f'cp/{index:06d}.data.cp',body) if body else None})
-            total+=len(data)
-            layout.append({**parse_metadata(meta,vintage=vintage),'total':size,'checksum':checksum,
-                           'content':{'size':len(data)} if data else None})
+        for row,data_len,layout_row in ordered_map(_encode_dtm_record,tasks):
+            rows.append(row)
+            total+=data_len
+            layout.append(layout_row)
             progress.update(1)
     validate_layout(layout,vintage=vintage)
     if total>0xffffffff:raise FormatError('DTM content total exceeds 32-bit length')
@@ -196,12 +233,10 @@ def validate_plan(root,device=None,*,vintage=False):
     if m.get('format')!='PanaPdtfTool.restore.v1':raise FormatError('unsupported Panasonic restore plan')
     if device and device!=m['device']:raise FormatError('restore device mismatch')
     device_name(m['device']);total=0;layout=[]
-    for row in track(m['records'],desc='DTM preflight',unit='record'):
-        meta=cps_decode(checked_file(root,row['metadata_cp']),m['pdtf_id'],m['device'],profile=profile);parsed=parse_metadata(meta,vintage=vintage)
-        data=cps_decode(checked_file(root,row['content_cp']),m['pdtf_id'],m['device'],profile=profile) if row.get('content_cp') else b''
-        if sum(data)&65535!=row['checksum']:raise FormatError('restore checksum mismatch')
-        layout.append({**parsed,'total':row['total'],'checksum':row['checksum'],'content':{'size':len(data)} if data else None})
-        total+=len(data)
+    tasks=((str(root),row,m['pdtf_id'],m['device'],vintage) for row in m['records'])
+    for data_len,layout_row in track(ordered_map(_preflight_dtm_record,tasks),total=len(m['records']),desc='DTM preflight',unit='record'):
+        layout.append(layout_row)
+        total+=data_len
     validate_layout(layout,vintage=vintage)
     end=cps_decode(checked_file(root,m['end_cp']),m['pdtf_id'],m['device'],profile=profile)
     if end!=metadata(b'END_OF_DATA',b'',total,vintage=vintage) or total!=m['total_bytes']:raise FormatError('DTM end/total mismatch')

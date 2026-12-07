@@ -1,6 +1,9 @@
 from datetime import datetime
+import struct
 from crypto.nec_cp import FormatError
 from protocol.pdtf.nec_codec import validate_id
+
+_RECORD_HDR = struct.Struct('>BIBHBHBH')
 
 
 class Bits:
@@ -74,9 +77,72 @@ def record_fields(kind, terminal, total, checksum, data):
     return b
 
 
+def _encode_record_24(kind, terminal, total, checksum, data):
+    if kind not in (0, 1, 2) or terminal not in (0, 1) or not 1 <= len(data) <= 2000:
+        raise FormatError('invalid DTM segment kind, terminal flag or length')
+    if not isinstance(total, int) or not 0 <= total < 0x100000000:
+        raise FormatError('PER integer outside field range')
+    if not isinstance(checksum, int) or not 0 <= checksum < 0x10000:
+        raise FormatError('PER integer outside field range')
+    n = len(data)
+    inner_len = 14 + n
+    prefix = bytes((0x8C, inner_len)) if inner_len < 128 else struct.pack('>BH', 0x8C, 0x8000 | inner_len)
+    return prefix + _RECORD_HDR.pack((kind << 4) | (terminal << 3), total, 0, checksum, 0, n - 1, 0, n - 1) + bytes(data)
+
+
+def _decode_record_24(raw, include_hex):
+    if len(raw) < 2:
+        raise FormatError('truncated DTM PER')
+    first = raw[1]
+    if first < 128:
+        size = first
+        off = 2
+    elif first >= 192:
+        raise FormatError('fragmented PER length unsupported')
+    else:
+        if len(raw) < 3:
+            raise FormatError('truncated DTM PER')
+        size = ((first & 63) << 8) | raw[2]
+        if size < 128:
+            raise FormatError('noncanonical PER length')
+        off = 3
+    if off + size > len(raw):
+        raise FormatError('truncated DTM PER')
+    if off + size != len(raw):
+        raise FormatError('extra DTM PER bytes/padding')
+    if size < 14:
+        return None
+    flags, total, z0, checksum, z1, n_m1, z2, decl_m1 = _RECORD_HDR.unpack_from(raw, off)
+    if flags & 0xC0:
+        raise FormatError('extended DTM data record')
+    kind = (flags >> 4) & 3
+    if kind > 2:
+        raise FormatError('invalid DTM segment')
+    terminal = (flags >> 3) & 1
+    if flags & 0x07:
+        raise FormatError('nonzero DTM PER alignment')
+    if z0 or z1 or z2:
+        raise FormatError('extended DTM record integer')
+    n = n_m1 + 1
+    declared = decl_m1 + 1
+    if n != declared or n > 2000:
+        raise FormatError('invalid DTM fragment length')
+    if 14 + n > size:
+        raise FormatError('truncated DTM PER')
+    if 14 + n != size:
+        raise FormatError('extra DTM PER bytes/padding')
+    row = {'choice': 24, 'kind': kind, 'terminal': terminal, 'total': total,
+           'checksum': checksum, 'data': bytes(raw[off + 14:off + size])}
+    if include_hex:
+        row['body_hex'] = raw.hex()
+    return row
+
+
 def request_body(choice, *, operation=0, identity=None, total=0, calendar=None,
                  kind=0, terminal=0, checksum=0, data=b'', vintage=False):
     if choice not in range(0,26 if vintage else 28,2):raise FormatError('not a DTM request choice')
+    if choice==24:
+        return _encode_record_24(kind,terminal,total,checksum,data)
     b=Bits()
     if choice<12:b.put(choice,5)
     if choice in (0,2,4,8,10,16,20,22,26):b.put(0,1)
@@ -91,11 +157,14 @@ def request_body(choice, *, operation=0, identity=None, total=0, calendar=None,
     elif choice==18:
         raw=encode_datetime(calendar)
         b.put(0,1);b.octets(raw+bytes(8))
-    elif choice==24:b=record_fields(kind,terminal,total,checksum,data)
     return b.packed() if choice<12 else envelope(choice,b,vintage=vintage)
 
 
-def decode_body(raw, *, vintage=False):
+def decode_body(raw, *, vintage=False, include_hex=True):
+    if raw and raw[0] == 0x8C:
+        fast = _decode_record_24(raw, include_hex)
+        if fast is not None:
+            return fast
     b=Bits(raw)
     extended=b.take(1)
     if extended:

@@ -16,6 +16,8 @@ from protocol.pdtf.panasonic_codec import request_body, decode_body, decode_date
 from function.panasonic_archive import save_blob, checked_file, parse_metadata, metadata, validate_plan
 from common.progress import bar, track
 
+POST_EXPORT_SETTLE_SECONDS = 0.5
+
 
 class Session(OMFLink):
     def __init__(self,args,log):
@@ -26,6 +28,8 @@ class Session(OMFLink):
 
     def start_reader(self):
         if self.dev is None or self.reader is not None:return
+        self.prev_include_hex=getattr(self.decoder,'include_hex',True)
+        self.decoder.include_hex=getattr(self.log,'save_log',True) or getattr(self.log,'verbose',False)
         def receive():
             while not self.reader_stop.is_set():
                 try:frame=self.next_frame(.5)
@@ -39,9 +43,12 @@ class Session(OMFLink):
 
     def stop_reader(self):
         if self.reader is None:return
-        self.reader_stop.set();self.reader.join(timeout=2)
-        if self.reader.is_alive():raise TimeoutError('DTM USB reader did not stop')
-        self.reader=None
+        try:
+            self.reader_stop.set();self.reader.join(timeout=2)
+            if self.reader.is_alive():raise TimeoutError('DTM USB reader did not stop')
+            self.reader=None
+        finally:
+            self.decoder.include_hex=getattr(self,'prev_include_hex',True)
 
     def send(self,choice,**fields):
         body=request_body(choice,vintage=self.vintage,**fields)
@@ -59,8 +66,11 @@ class Session(OMFLink):
             else:frame=self.next_frame(seconds_left)
             if (frame['da'],frame['sa'],frame['pd'])!=(254,255,109):
                 self.log.add('other_frame',**frame);continue
-            row=decode_body(bytes.fromhex(frame['body_hex']),vintage=self.vintage)
-            self.log.add('dtm_reply',**{k:(v.hex() if isinstance(v,bytes) else v) for k,v in row.items() if k!='data'})
+            should_log=getattr(self.log,'save_log',True) or getattr(self.log,'verbose',False)
+            raw_body=frame['body'] if 'body' in frame else bytes.fromhex(frame['body_hex'])
+            row=decode_body(raw_body,vintage=self.vintage,include_hex=should_log)
+            if should_log:
+                self.log.add('dtm_reply',**{k:(v.hex() if isinstance(v,bytes) else v) for k,v in row.items() if k!='data'})
             return row
         raise TimeoutError('DTM response timed out')
 
@@ -89,9 +99,11 @@ class Session(OMFLink):
             raise FormatError('DTM import ended before END_OF_DATA')
         raw=usb.read_endpoint(self.dev,self.log,self.candidate['bulk_in'],16384,1,'DTM-error-check')
         frames=list(self.pending);self.pending.clear();frames.extend(self.decoder.feed(raw or b''))
+        should_log=getattr(self.log,'save_log',True) or getattr(self.log,'verbose',False)
         for frame in frames:
             if (frame['da'],frame['sa'],frame['pd'])!=(254,255,109):continue
-            row=decode_body(bytes.fromhex(frame['body_hex']),vintage=self.vintage)
+            raw_body=frame['body'] if 'body' in frame else bytes.fromhex(frame['body_hex'])
+            row=decode_body(raw_body,vintage=self.vintage,include_hex=should_log)
             if row['choice']==7:raise FormatError(f'DTM import ended before END_OF_DATA: {row}')
             self.messages.append(row)
         if self.decoder.errors:raise FormatError('malformed DTM wire frame: '+str(self.decoder.errors))
@@ -107,10 +119,15 @@ class Session(OMFLink):
         if identity is not None:
             self.send(14,identity=identity);self.wait(15,{16})
 
-    def close_application(self):
+    def close_application(self,*,allow_partial=False):
         if not self.started:return None
         self.send(22);reply=self.wait(23,{16} if self.vintage else {16,20,21})
         self.started=False
+        if reply['status_code']==20 and allow_partial and not self.vintage:
+            self.log.add('dtm_session_partial_status',status_code=reply['status_code'],body_hex=reply.get('body_hex'))
+            print_status(f"DTM session ended with partial status (status_code=20): {reply}",ok=False)
+            self.application_shutdown_verified=True
+            return reply
         if reply['status_code']!=16:raise FormatError(f'DTM session ended with partial/error status: {reply}')
         self.application_shutdown_verified=True
         return reply
@@ -158,9 +175,9 @@ class Receiver:
         if row['kind']==2:self.finish(bytes(self.cipher))
 
     def finish(self,cp):
-        row=self.current;data=self.decode(cp) if cp else b''
+        row=self.current;flag=row['parsed']['chunk']
+        data=self.decode(cp) if cp else b''
         if sum(data)&65535!=row['checksum']:raise FormatError('DTM plaintext checksum mismatch')
-        flag=row['parsed']['chunk']
         if flag==0 and len(data)!=row['total'] or flag!=0 and not 0<len(data)<=min(row['total'],self.profile.max_plain):
             raise FormatError('DTM content length disagrees with object header')
         if cp:row['content_cp']=save_blob(self.root,f'cp/{len(self.records):06d}.data.cp',cp)
@@ -188,7 +205,7 @@ def record_imei(result, reply, log):
 def backup_capture(args,output,identity=DEFAULT_ID):
     model=device_name(getattr(args,'device',None))
     vintage=is_vintage(args);profile=panasonic_profile(vintage)
-    require_live_ids(args);root=Path(output);root.mkdir(parents=True,exist_ok=True)
+    require_live_ids(args);root=Path(output);root.mkdir(parents=True,exist_ok=True);(root/'cp').mkdir(parents=True,exist_ok=True)
     log=ToolLog(root,save_log=args.savelog,verbose=args.verbose)
     receiver=Receiver(root,model,identity,vintage=vintage)
     result={'format':'PanaPdtfTool.capture.v1','protocol':profile.name,'device':model,'pdtf_id':identity,
@@ -207,6 +224,8 @@ def backup_capture(args,output,identity=DEFAULT_ID):
                     if row['choice']!=24:raise FormatError(f'unexpected DTM export reply: {row}')
                     before=receiver.total;receiver.feed(row);progress.update(receiver.total-before)
                     if args.verbose:log.add('dtm_saved',records=len(receiver.records),plain_bytes=receiver.total)
+            if POST_EXPORT_SETTLE_SECONDS>0:
+                time.sleep(POST_EXPORT_SETTLE_SECONDS)
             session.send(16);clock=session.wait(17);result['calendar_hex']=clock['calendar'].hex()
             if clock['calendar']==bytes(8):
                 result['local_time']='Time Not Set'
@@ -216,7 +235,9 @@ def backup_capture(args,output,identity=DEFAULT_ID):
                 raise FormatError(f'DTM choice 17 rejected: {clock}')
             else:
                 result['local_time']=decode_datetime(clock['calendar'])
-            session.close_application()
+            close_reply=session.close_application(allow_partial=True)
+            if close_reply and close_reply.get('status_code')!=16:
+                result['close_status_code']=close_reply['status_code']
         result.update(whole_export_complete=True,plain_bytes=receiver.total,end_cp=receiver.end_cp)
     except BaseException as error:
         result['error']=str(error);raise
@@ -240,23 +261,30 @@ def restore_device(args,source,apply=False):
             result['import_preparation_reset_confirmed']=True
             session.send(6,total=plan['total_bytes']);session.wait(25,{6})
             deadline=time.monotonic()+args.transfer_timeout
-            def send_record(row,terminal=0):
-                if time.monotonic()>=deadline:raise TimeoutError('DTM restore deadline reached')
-                header=checked_file(root,row['metadata_cp'])
-                session.send(24,kind=1,terminal=terminal,total=row['total'],checksum=row['checksum'],data=header)
-                if not terminal:session.check_device_errors()
-                if row.get('content_cp'):
-                    cp=checked_file(root,row['content_cp'])
-                    for off in range(0,len(cp),2000):
-                        if time.monotonic()>=deadline:raise TimeoutError('DTM restore deadline reached')
-                        session.send(24,kind=2 if off+2000>=len(cp) else 0,total=row['total'],checksum=row['checksum'],data=cp[off:off+2000])
-                        session.check_device_errors()
-                if terminal:result['end_marker_sent']=True
-                else:result['sent_records']=result.get('sent_records',0)+1
-                log.add('dtm_record_sent',records=result.get('sent_records',0),terminal=bool(terminal),
-                        total_records=len(plan['records']))
-            for row in track(plan['records'],desc='DTM upload',unit='record'):send_record(row)
-            send_record({'metadata_cp':plan['end_cp'],'total':0,'checksum':0},1)
+            total_cp_bytes=sum(row['content_cp']['size'] for row in plan['records'] if row.get('content_cp'))
+            with (bar(total=len(plan['records']),desc='DTM upload',unit='record',position=0) as rec_bar,
+                  bar(total=total_cp_bytes,desc='DTM bytes',unit='B',unit_scale=True,unit_divisor=1024,position=1,leave=False) as byte_bar):
+                def send_record(row,terminal=0):
+                    if time.monotonic()>=deadline:raise TimeoutError('DTM restore deadline reached')
+                    header=checked_file(root,row['metadata_cp'])
+                    session.send(24,kind=1,terminal=terminal,total=row['total'],checksum=row['checksum'],data=header)
+                    if not terminal:session.check_device_errors()
+                    if row.get('content_cp'):
+                        cp=checked_file(root,row['content_cp'])
+                        for off in range(0,len(cp),2000):
+                            if time.monotonic()>=deadline:raise TimeoutError('DTM restore deadline reached')
+                            chunk=cp[off:off+2000]
+                            session.send(24,kind=2 if off+2000>=len(cp) else 0,total=row['total'],checksum=row['checksum'],data=chunk)
+                            session.check_device_errors()
+                            byte_bar.update(len(chunk))
+                    if terminal:result['end_marker_sent']=True
+                    else:
+                        result['sent_records']=result.get('sent_records',0)+1
+                        rec_bar.update(1)
+                    log.add('dtm_record_sent',records=result.get('sent_records',0),terminal=bool(terminal),
+                            total_records=len(plan['records']))
+                for row in plan['records']:send_record(row)
+                send_record({'metadata_cp':plan['end_cp'],'total':0,'checksum':0},1)
             session.wait(7,{6},max(.001,deadline-time.monotonic()))
             result['device_transfer_confirmed']=True
             session.close_application()

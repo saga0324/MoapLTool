@@ -4,6 +4,7 @@ import io
 import tarfile
 from pathlib import Path
 from crypto.nec_cp import FormatError, cps_decode, cps_encode
+from common.parallel import ordered_map
 from common.progress import track
 from crypto.models import DEFAULT_ID, select_device, device_name
 from crypto.profiles import require_protocol
@@ -121,6 +122,22 @@ def split_tar(data, limit=300*1024):
     return output
 
 
+def _unpack_cp_volume(task):
+    path_str, expected_size, expected_sha256, identity, device = task
+    blob = Path(path_str).read_bytes()
+    if len(blob) != expected_size or digest(blob) != expected_sha256:
+        raise FormatError('capture manifest hash mismatch')
+    return expected_sha256, cps_decode(blob, identity, device)
+
+
+def _encode_cp_volume(task):
+    ident, vol, identity, device = task
+    cp = cps_encode(vol, identity, device)
+    if cps_decode(cp, identity, device) != vol:
+        raise FormatError('new CP roundtrip failed')
+    return ident, cp, digest(cp), len(vol), digest(vol)
+
+
 def unpack_capture(source, output, identity=DEFAULT_ID, progress=None, device=None):
     device=select_device(device)
     source,output=Path(source),Path(output)
@@ -130,22 +147,20 @@ def unpack_capture(source, output, identity=DEFAULT_ID, progress=None, device=No
     recorded=result.get('device')
     device=select_device(device,recorded if isinstance(recorded,str) else None)
     items=result['cp_volumes']
+    for item in items:
+        if (source/item['file']).name!=item['file']:raise FormatError('unsafe capture path')
     output.mkdir(parents=True,exist_ok=True)
     invalidate_metadata(output/'backup.json')
     volumes=output/'volumes';volumes.mkdir(exist_ok=True)
     for old in volumes.glob('[0-9][0-9][0-9][0-9]-*'):
         if old.is_file() and old.suffix in ('.bin','.tar'):old.unlink()
     records=[];object_id=1;tar_groups={3:[],4:[],5:[]}
-    for i,item in enumerate(track(items, desc='Decrypt backup'),1):
-        p=source/item['file']
-        if p.name!=item['file']:raise FormatError('unsafe capture path')
-        blob=p.read_bytes()
-        if len(blob)!=item['size'] or digest(blob)!=item['sha256']:raise FormatError('capture manifest hash mismatch')
-        plain=cps_decode(blob,identity,device)
+    tasks=[(str(source/item['file']),item['size'],item['sha256'],identity,device) for item in items]
+    for i,(cp_sha256,plain) in enumerate(track(ordered_map(_unpack_cp_volume,tasks),total=len(items),desc='Decrypt backup'),1):
         if object_id>5:raise FormatError('extra volumes after contents3')
         name=f'{i:04d}-{NAMES[object_id]}.bin' if object_id<=2 else f'{i:04d}-{NAMES[object_id]}.tar'
         (volumes/name).write_bytes(plain)
-        row={'file':'volumes/'+name,'object':object_id,'size':len(plain),'sha256':digest(plain),'cp_sha256':digest(blob)}
+        row={'file':'volumes/'+name,'object':object_id,'size':len(plain),'sha256':digest(plain),'cp_sha256':cp_sha256}
         records.append(row)
         if object_id==1:
             if len(plain)!=0x100000:raise FormatError('BSS must be 1 MiB')
@@ -282,13 +297,12 @@ def prepare_restore(root, output, identity=DEFAULT_ID,device=None):
         if old.is_file():old.unlink()
     records=[]
     grouped=[(ident,[data] if ident<=2 else split_tar(data)) for ident,data in enumerate(blobs,1)]
-    for ident,vol in track([(ident,vol) for ident,vols in grouped for vol in vols], desc='Encode restore'):
-        cp=cps_encode(vol,identity,device)
-        if cps_decode(cp,identity,device)!=vol:raise FormatError('new CP roundtrip failed')
+    tasks=[(ident,vol,identity,device) for ident,vols in grouped for vol in vols]
+    for ident,cp,cp_sha256,plain_size,plain_sha256 in track(ordered_map(_encode_cp_volume,tasks),total=len(tasks),desc='Encode restore'):
         name=f'cp-{len(records)+1:04d}.bin'
         (output/name).write_bytes(cp)
-        records.append({'file':name,'object':ident,'size':len(cp),'sha256':digest(cp),
-                        'plain_size':len(vol),'plain_sha256':digest(vol)})
+        records.append({'file':name,'object':ident,'size':len(cp),'sha256':cp_sha256,
+                        'plain_size':plain_size,'plain_sha256':plain_sha256})
     plan={'format':'PdtfTool.restore.v1','protocol':'nec-pdtf','device':device,'pdtf_id':identity,'volumes':records,
           'source_backup_sha256':source_hash,'source_objects':m['objects'],'validated':True}
     write_metadata(output/'restore.json',plan)

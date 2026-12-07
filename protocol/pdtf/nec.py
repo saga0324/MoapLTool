@@ -5,6 +5,7 @@ from pathlib import Path
 import protocol.omf.usb_core as usb
 from crypto.nec_cp import FormatError, cps_decode
 from common.progress import track, TransferProgress
+from common.parallel import ordered_map
 from protocol.pdtf.nec_codec import request_frame, decode_response, OPERATIONS, validate_id, encode_datetime, decode_datetime, format_pdtp_reply
 from crypto.models import select_device, device_name
 from common.cli import require_usb_ids
@@ -180,11 +181,66 @@ NEC_RESTORE_MIN_GAP_SECONDS=.002
 NEC_RESTORE_BURST_BYTES=7680
 NEC_RESTORE_BURST_PAUSE_SECONDS=.030
 
+NEC_RESTORE_PACING_CHOICES=('auto','balanced','fast','conservative')
+NEC_RESTORE_PACING_PROFILES={
+    'conservative':{
+        'profile':'nec-conservative',
+        'fragment_bytes':NEC_RESTORE_FRAGMENT_SIZE,
+        'min_gap_seconds':NEC_RESTORE_MIN_GAP_SECONDS,
+        'burst_bytes':NEC_RESTORE_BURST_BYTES,
+        'burst_pause_seconds':NEC_RESTORE_BURST_PAUSE_SECONDS,
+    },
+    'fullspeed':{
+        'profile':'nec-fullspeed',
+        'fragment_bytes':1020,
+        'min_gap_seconds':0.,
+        'burst_bytes':3060,
+        'burst_pause_seconds':.015,
+    },
+    'balanced':{
+        'profile':'nec-balanced',
+        'fragment_bytes':1968,
+        'min_gap_seconds':0.,
+        'burst_bytes':31488,
+        'burst_pause_seconds':.010,
+    },
+    'fast':{
+        'profile':'nec-fast',
+        'fragment_bytes':2044,
+        'min_gap_seconds':0.,
+        'burst_bytes':32704,
+        'burst_pause_seconds':.005,
+    },
+}
+
+
+def select_restore_pacing(mode='auto',bulk_out_mps=None):
+    """Select an NEC PDTF restore pacing profile from mode and endpoint max packet size."""
+    if mode not in NEC_RESTORE_PACING_CHOICES:
+        raise FormatError(f'unsupported NEC restore pacing mode: {mode}')
+    if mode=='auto':
+        if isinstance(bulk_out_mps,int) and bulk_out_mps>=512:
+            key='balanced'
+        elif isinstance(bulk_out_mps,int) and bulk_out_mps>0:
+            key='fullspeed'
+        else:
+            key='conservative'
+    else:
+        key=mode
+    selected=dict(NEC_RESTORE_PACING_PROFILES[key])
+    selected['selected_mode']=mode
+    selected['bulk_out_mps']=bulk_out_mps
+    return selected
+
 
 class _NecRestorePacer:
-    def __init__(self,clock=None,sleep=None):
+    def __init__(self,clock=None,sleep=None,*,min_gap_seconds=NEC_RESTORE_MIN_GAP_SECONDS,
+                 burst_bytes=NEC_RESTORE_BURST_BYTES,burst_pause_seconds=NEC_RESTORE_BURST_PAUSE_SECONDS):
         self.clock=clock or time.monotonic
         self.sleep=sleep or time.sleep
+        self.min_gap_seconds=min_gap_seconds
+        self.burst_bytes=burst_bytes
+        self.burst_pause_seconds=burst_pause_seconds
         self.next_write_not_before=None
         self.bytes_since_burst_pause=0
         self.fragments=0
@@ -203,12 +259,12 @@ class _NecRestorePacer:
         self.fragments+=1
         self.payload_bytes+=payload_bytes
         self.bytes_since_burst_pause+=payload_bytes
-        delay=NEC_RESTORE_MIN_GAP_SECONDS
-        if more_in_cp and self.bytes_since_burst_pause>=NEC_RESTORE_BURST_BYTES:
-            delay=max(delay,NEC_RESTORE_BURST_PAUSE_SECONDS)
+        delay=self.min_gap_seconds
+        if more_in_cp and self.burst_bytes>0 and self.bytes_since_burst_pause>=self.burst_bytes:
+            delay=max(delay,self.burst_pause_seconds)
             self.bytes_since_burst_pause=0
             self.burst_pauses+=1
-        self.next_write_not_before=self.clock()+delay
+        self.next_write_not_before=(self.clock()+delay) if delay>0 else None
 
 
 def reject_vintage_pdtf(args):
@@ -284,7 +340,7 @@ def backup_capture(args,output,identity,limit=-1):
             session.prepare(identity)
             session.send(2,126,1)
             result['start_export_requested']=True
-            with TransferProgress('Backup received') as progress:
+            with TransferProgress('Backup received', total=limit if limit > 0 else None) as progress:
                 log.progress = progress
                 try:
                     core.receive_cp(session.dev,session.candidate,settings,log,result,session.decoder)
@@ -303,6 +359,18 @@ def backup_capture(args,output,identity,limit=-1):
         write_metadata(Path(output)/'capture.json',result)
 
 
+def _preflight_restore_volume(task):
+    path_str, expected_size, expected_sha256, expected_plain_size, expected_plain_sha256, pdtf_id, device = task
+    from function.nec_archive import digest
+    raw = Path(path_str).read_bytes()
+    if len(raw) != expected_size or digest(raw) != expected_sha256:
+        raise FormatError('restore plan hash/order mismatch')
+    plain = cps_decode(raw, pdtf_id, device)
+    if digest(plain) != expected_plain_sha256 or len(plain) != expected_plain_size:
+        raise FormatError('restore plain hash mismatch')
+    return raw, plain
+
+
 def validate_restore_plan(root):
     root=Path(root)
     plan=read_metadata(root/'restore.json')
@@ -310,19 +378,20 @@ def validate_restore_plan(root):
     if plan.get('format')!='PdtfTool.restore.v1' or not plan.get('validated'):
         raise FormatError('unsupported/unvalidated restore plan')
     device=device_name(plan.get('device'))
-    from function.nec_archive import digest, MARKER, join_tar_volumes, validate_tar
+    from function.nec_archive import MARKER, join_tar_volumes, validate_tar
     expected=1;contents=[];groups={3:[],4:[],5:[]}
     if not 1<=len(plan['volumes'])<=4096:raise FormatError('restore volume count out of bounds')
     if not 1<=len(plan['pdtf_id'])<=32 or not plan['pdtf_id'].isascii() or not plan['pdtf_id'].isalnum():
         raise FormatError('invalid plan PDTF ID')
-    for row in track(plan['volumes'], desc='Preflight'):
+    for row in plan['volumes']:
         if Path(row['file']).name!=row['file']:raise FormatError('unsafe restore plan path')
+    tasks=[(str(root/row['file']),row['size'],row['sha256'],row['plain_size'],row['plain_sha256'],plan['pdtf_id'],device)
+           for row in plan['volumes']]
+    for row,(raw,plain) in track(zip(plan['volumes'],ordered_map(_preflight_restore_volume,tasks)),
+                                 total=len(plan['volumes']),desc='Preflight'):
         if expected>5:raise FormatError('restore plan has extra volumes after object 5')
-        raw=(root/row['file']).read_bytes()
-        if len(raw)!=row['size'] or digest(raw)!=row['sha256'] or row['object']!=expected:
+        if row['object']!=expected:
             raise FormatError('restore plan hash/order mismatch')
-        plain=cps_decode(raw,plan['pdtf_id'],device)
-        if digest(plain)!=row['plain_sha256'] or len(plain)!=row['plain_size']:raise FormatError('restore plain hash mismatch')
         if expected==1:
             if len(plain)!=1048576:raise FormatError('BSS size mismatch')
             expected=2
@@ -358,18 +427,29 @@ def restore_device(args,source,output,apply=False):
     if not apply:
         raise FormatError('restore requires --yes')
     require_usb_ids(args)
+    pacing_mode=getattr(args,'pacing','auto')
+    if pacing_mode not in NEC_RESTORE_PACING_CHOICES:
+        raise FormatError(f'unsupported NEC restore pacing mode: {pacing_mode}')
     plan,contents=validate_restore_plan(source)
     device=select_device(device,plan.get('device'))
-    fragment_size=NEC_RESTORE_FRAGMENT_SIZE
-    pacing_profile={'profile':'nec-conservative','fragment_bytes':fragment_size,
-                    'minimum_gap_after_usb_write_ms':int(NEC_RESTORE_MIN_GAP_SECONDS*1000),
-                    'burst_bytes':NEC_RESTORE_BURST_BYTES,
-                    'burst_pause_ms':int(NEC_RESTORE_BURST_PAUSE_SECONDS*1000)}
     log=ToolLog(output,save_log=getattr(args,'savelog',False),verbose=getattr(args,'verbose',False))
-    result={'status':'running','device':device,'applied_volumes':0,'restore_complete':False,
-            'fragment_pacing':pacing_profile}
+    result={'status':'running','device':device,'applied_volumes':0,'restore_complete':False}
     try:
         with Session(args,log) as session:
+            bulk_out_mps=session.candidate.get('bulk_out_mps') if session.candidate else None
+            pacing=select_restore_pacing(pacing_mode,bulk_out_mps)
+            fragment_size=pacing['fragment_bytes']
+            pacing_profile={
+                'profile':pacing['profile'],
+                'selected_mode':pacing['selected_mode'],
+                'bulk_out_mps':pacing['bulk_out_mps'],
+                'fragment_bytes':fragment_size,
+                'minimum_gap_after_usb_write_ms':round(pacing['min_gap_seconds']*1000,3),
+                'burst_bytes':pacing['burst_bytes'],
+                'burst_pause_ms':round(pacing['burst_pause_seconds']*1000,3),
+            }
+            result['fragment_pacing']=pacing_profile
+            log.add('restore_pacing',**pacing_profile)
             session.prepare(plan['pdtf_id'],True)
             session.send(2,126,3)
             with TransferProgress('Restore confirmed', total=len(contents)) as progress:
@@ -380,7 +460,9 @@ def restore_device(args,source,output,apply=False):
                     log.result('restore-result.log',result)
                     session.status(2,126,9,len(cp).to_bytes(4,'little'))
                     result['phase']='upload_cp'
-                    pacer=_NecRestorePacer()
+                    pacer=_NecRestorePacer(min_gap_seconds=pacing['min_gap_seconds'],
+                                           burst_bytes=pacing['burst_bytes'],
+                                           burst_pause_seconds=pacing['burst_pause_seconds'])
                     fragment_count=0
                     for off in range(0,len(cp),fragment_size):
                         chunk = cp[off:off+fragment_size]
