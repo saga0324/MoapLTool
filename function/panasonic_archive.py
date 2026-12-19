@@ -106,10 +106,13 @@ def publish(root,records,end,device,identity,source,*,vintage=False):
     validate_layout(records,vintage=vintage)
     total=sum(row['content']['size'] if row.get('content') else 0 for row in records)
     if end!=metadata(b'END_OF_DATA',b'',total,vintage=vintage):raise FormatError('DTM end/total mismatch')
-    export_tree(root,records,vintage=vintage)
+    symlink_mode=export_tree(root,records,vintage=vintage)
     m={'format':'PanaPdtfTool.backup.v3','protocol':profile.name,'device':device_name(device),
        'pdtf_id':identity,'complete':True,'records':records,
        'end_metadata':save_blob(root,'end.meta',end),'plain_bytes':total,'source':source}
+    if symlink_mode=='manifest':
+        m['symlink_mode']='manifest'
+        m['symlinks_file']='symlinks.json'
     write_metadata(root/'backup.json',m);return m
 
 
@@ -169,7 +172,7 @@ def unpack_capture(source,output,identity=None,device=None,*,vintage=False):
     identity=identity or m['pdtf_id'];records=[]
     if source.resolve()==output.resolve():raise FormatError('capture and unpack output must differ')
     if any((output/name).exists() or (output/name).is_symlink()
-           for name in ('backup.json','records','files','end.meta','eeprom.bin','no_clear_bss.bin')):
+           for name in ('backup.json','records','files','end.meta','eeprom.bin','no_clear_bss.bin','symlinks.json')):
         raise FormatError('output already contains backup data; choose a new directory')
     output.mkdir(parents=True,exist_ok=True);(output/'records').mkdir(parents=True,exist_ok=True)
     invalidate_metadata(output/'backup.json')
@@ -195,7 +198,10 @@ def load_backup(root,device=None,*,vintage=False):
     total=sum(row['content']['size'] if row.get('content') else 0 for row in m['records'])
     end=checked_file(root,m['end_metadata'])
     if end!=metadata(b'END_OF_DATA',b'',total,vintage=vintage) or total!=m['plain_bytes']:raise FormatError('DTM end/total mismatch')
-    inventory(root,vintage=vintage)
+    symlink_mode=m.get('symlink_mode')
+    if symlink_mode not in (None,'native','manifest'):
+        raise FormatError('unsupported Panasonic symlink mode')
+    inventory(root,vintage=vintage,symlink_mode=symlink_mode)
     return m
 
 

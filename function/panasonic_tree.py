@@ -1,11 +1,14 @@
 from contextlib import contextmanager
+import errno
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import stat
 import unicodedata
 
+from common.io import print_status, read_metadata, write_metadata
 from crypto.nec_cp import FormatError
 from crypto.profiles import panasonic_profile
 from function.panasonic_archive import metadata, record_data
@@ -13,6 +16,13 @@ from function.panasonic_archive import metadata, record_data
 
 SPECIAL = {b'EEPROM': 'eeprom.bin', b'NO_CLEAR_BSS': 'no_clear_bss.bin'}
 SPECIAL_FILES = set(SPECIAL.values())
+SYMLINKS_MANIFEST = 'symlinks.json'
+SYMLINKS_FORMAT = 'PanaPdtfTool.symlinks.v1'
+_SYMLINK_FALLBACK_WINERRORS = frozenset((1, 5, 50, 1314))
+_SYMLINK_FALLBACK_ERRNOS = frozenset(
+    code for name in ('EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS')
+    if (code := getattr(errno, name, None)) is not None
+)
 
 
 def display_component(raw):
@@ -83,6 +93,66 @@ def link_native(text):
                      else native_component(part) for part in text.split('/'))
 
 
+def _is_symlink_unsupported(error):
+    if isinstance(error, NotImplementedError):
+        return True
+    if not isinstance(error, OSError):
+        return False
+    winerror = getattr(error, 'winerror', None)
+    if winerror is not None:
+        return winerror in _SYMLINK_FALLBACK_WINERRORS
+    return error.errno in _SYMLINK_FALLBACK_ERRNOS
+
+
+def write_symlinks_manifest(root, links):
+    write_metadata(Path(root) / SYMLINKS_MANIFEST, {'format': SYMLINKS_FORMAT, 'links': dict(links)})
+
+
+def load_symlinks_manifest(root, *, required=False, vintage=False):
+    path = Path(root) / SYMLINKS_MANIFEST
+    if path.is_symlink():
+        raise FormatError('symlinks.json must be a regular file')
+    if not path.exists():
+        if required:
+            raise FormatError('missing symlinks.json for manifest-mode backup')
+        return {}
+    if not path.is_file():
+        raise FormatError('symlinks.json must be a regular file')
+    try:
+        data = read_metadata(path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise FormatError('invalid symlinks.json') from error
+    if not isinstance(data, dict) or data.get('format') != SYMLINKS_FORMAT or not isinstance(data.get('links'), dict):
+        raise FormatError('unsupported or invalid symlinks.json')
+    links = {}
+    for key, target in data['links'].items():
+        if not isinstance(key, str) or not isinstance(target, str):
+            raise FormatError('unsupported or invalid symlinks.json')
+        if vintage:
+            raise FormatError('vintage Panasonic does not support symlink entries: ' + key)
+        if '\\' in key or not key.startswith('files/'):
+            raise FormatError('invalid symlink key in symlinks.json: ' + key)
+        parts = key.split('/')
+        if len(parts) < 2 or any(part in ('', '.', '..') for part in parts[1:]):
+            raise FormatError('invalid symlink key in symlinks.json: ' + key)
+        for part in parts[1:]:
+            native_component(part)
+        raw_target = link_native(target)
+        if not raw_target or b'\0' in raw_target:
+            raise FormatError('invalid symlink target in symlinks.json: ' + key)
+        links[key] = target
+    return links
+
+
+def read_link_target(root, key, manifest_links=None):
+    if manifest_links is not None and key in manifest_links:
+        return manifest_links[key]
+    target = os.readlink(Path(root) / key)
+    if os.name == 'nt':
+        target = target.replace('\\', '/')
+    return target
+
+
 def export_tree(root, records, *, vintage=False):
     root = Path(root)
     (root/'files').mkdir(exist_ok=False)
@@ -104,17 +174,36 @@ def export_tree(root, records, *, vintage=False):
         if key not in SPECIAL_FILES and stat.S_ISDIR(mode):
             target.mkdir(exist_ok=True)
         elif key not in SPECIAL_FILES and stat.S_ISLNK(mode):
+            if vintage:
+                raise FormatError('vintage Panasonic does not support symlink entries: ' + key)
             _, data = record_data(root, row, vintage=vintage)
-            links.append((target, link_display(data)))
+            links.append((key, target, link_display(data)))
         else:
             with target.open('xb') as stream:
                 for index in indices:
                     stream.write(record_data(root, records[index], vintage=vintage)[1])
-    for target, link in links:
-        os.symlink(link, target)
+    if links:
+        created = []
+        fallback_error = None
+        for _, target, link in links:
+            try:
+                os.symlink(link, target)
+            except (OSError, NotImplementedError) as error:
+                if not _is_symlink_unsupported(error):
+                    raise
+                fallback_error = error
+                break
+            created.append(target)
+        if fallback_error is not None:
+            for target in created:
+                target.unlink(missing_ok=True)
+            write_symlinks_manifest(root, {key: link for key, _, link in links})
+            print_status(f'OS symlink unavailable ({fallback_error}); saved {len(links):,} symlinks to {SYMLINKS_MANIFEST}')
+            return 'manifest'
+    return 'native'
 
 
-def inventory(root, *, vintage=False):
+def inventory(root, *, vintage=False, symlink_mode=None):
     profile = panasonic_profile(vintage)
     root = Path(root)
     tree = root/'files'
@@ -122,6 +211,7 @@ def inventory(root, *, vintage=False):
         raise FormatError('editable files/ must be a real directory')
     nodes = {'files': stat.S_IFDIR}
     folded = {'files'}
+    dir_spellings = {'files': 'files'}
     native_names = set()
     def walk(directory, prefix, native_prefix=()):
         with os.scandir(directory) as stream:
@@ -151,8 +241,28 @@ def inventory(root, *, vintage=False):
                     raise FormatError('vintage Panasonic file exceeds 6 MiB limit: ' + key)
             nodes[key] = kind
             if kind == stat.S_IFDIR:
+                dir_spellings[identity] = unicodedata.normalize('NFC', key)
                 walk(entry.path, key, native_path)
     walk(tree, 'files')
+    manifest_links = load_symlinks_manifest(root, required=(symlink_mode == 'manifest'), vintage=vintage)
+    for key in manifest_links:
+        parts = key.split('/')
+        native_path = tuple(native_component(part) for part in parts[1:])
+        if native_path in native_names:
+            raise FormatError('editable names encode to the same handset path: ' + key)
+        native_names.add(native_path)
+        identity = unicodedata.normalize('NFC', key).casefold()
+        if identity in folded:
+            raise FormatError('editable paths collide: ' + key)
+        folded.add(identity)
+        parent_key = '/'.join(parts[:-1])
+        parent_nfc = unicodedata.normalize('NFC', parent_key)
+        parent_folded = parent_nfc.casefold()
+        if parent_folded not in dir_spellings:
+            raise FormatError('symlink parent directory missing in files/: ' + key)
+        if dir_spellings[parent_folded] != parent_nfc:
+            raise FormatError('handset directory names collide: ' + key)
+        nodes[key] = stat.S_IFLNK
     for name in SPECIAL.values():
         path = root/name
         if path.is_symlink() or not path.is_file():
@@ -202,7 +312,7 @@ def original_fingerprint(root, records, indices, *, vintage=False):
     return size, value.digest()
 
 
-def edited_records(root, key, kind, original=None, old_data=b'', *, vintage=False):
+def edited_records(root, key, kind, original=None, old_data=b'', *, vintage=False, manifest_links=None):
     profile = panasonic_profile(vintage)
     if key in SPECIAL_FILES:
         path = b'EEPROM' if key == 'eeprom.bin' else b'NO_CLEAR_BSS'
@@ -223,7 +333,7 @@ def edited_records(root, key, kind, original=None, old_data=b'', *, vintage=Fals
         if vintage:
             raise FormatError('vintage Panasonic does not support symlink entries: ' + key)
         trailer = old_data[len(old_data.rstrip(b'\0')):] if original and stat.S_ISLNK(original['mode']) else b'\0'
-        data = link_native(os.readlink(Path(root)/key)) + trailer
+        data = link_native(read_link_target(root, key, manifest_links)) + trailer
         yield metadata(path, name, mode, vintage=vintage), data, len(data), sum(data) & 65535
     else:
         with regular_file(Path(root)/key) as (stream, size):
@@ -242,7 +352,9 @@ def edited_records(root, key, kind, original=None, old_data=b'', *, vintage=Fals
 
 def restore_records(root, manifest, *, vintage=False):
     records = manifest['records']
-    nodes = inventory(root, vintage=vintage)
+    symlink_mode = manifest.get('symlink_mode')
+    nodes = inventory(root, vintage=vintage, symlink_mode=symlink_mode)
+    manifest_links = load_symlinks_manifest(root, required=(symlink_mode == 'manifest'), vintage=vintage)
     by_name = {unicodedata.normalize('NFC', key): key for key in nodes}
     original_groups = list(groups(records))
     implicit = {'files'}
@@ -264,15 +376,15 @@ def restore_records(root, manifest, *, vintage=False):
             same = file_fingerprint(Path(root)/key) == original_fingerprint(root, records, indices, vintage=vintage)
         elif same and kind == stat.S_IFLNK:
             _, old_data = record_data(root, original, vintage=vintage)
-            same = link_native(os.readlink(Path(root)/key)) == old_data.rstrip(b'\0')
+            same = link_native(read_link_target(root, key, manifest_links)) == old_data.rstrip(b'\0')
         if same:
             for index in indices:
                 row = records[index]
                 raw, data = record_data(root, row, vintage=vintage)
                 yield raw, data, row['total'], row['checksum']
         else:
-            yield from edited_records(root, key, kind, original, old_data, vintage=vintage)
+            yield from edited_records(root, key, kind, original, old_data, vintage=vintage, manifest_links=manifest_links)
     for key, kind in nodes.items():
         if key in handled or kind == stat.S_IFDIR and unicodedata.normalize('NFC', key) in implicit:
             continue
-        yield from edited_records(root, key, kind, vintage=vintage)
+        yield from edited_records(root, key, kind, vintage=vintage, manifest_links=manifest_links)

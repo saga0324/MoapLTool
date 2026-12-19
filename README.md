@@ -8,7 +8,7 @@
 * **CP & Cryptographic Tools**: Encode or decode local CP files and run raw MISTY1 CBC encryption and decryption locally.
 * **Migration & Device Control**: Query IMEI, readiness, size estimate, and migration ID; manage the NEC handset clock, user reset, and system initialization.
 * **Version Queries & Comparison**: Read NEC and Panasonic model/software versions.
-* **Low-Level Memory & Flash Dumping**: Read, dump, and write raw NV memory (`acpu`, `ccpu`, `noclear`); dump NEC NAND (main/OOB with resume) and Panasonic NAND main-area ranges, physical RAM, and eMMC sectors.
+* **Low-Level Memory & Flash Dumping**: Read, dump, and write raw NV memory (`acpu`, `ccpu`, `noclear`); dump NEC NAND (main/OOB with resume) and Panasonic NAND volumes or ranges with optional OOB, physical RAM, and eMMC sectors.
 * **SD Card Operations**: Export NEC RAM, NAND, and diagnostic logs to the handset SD card, and run native Panasonic handset SD backup and restore.
 * **Legacy Protocol Support**: Support older OMF/DTM protocol generations (such as the 901i Series) via an explicit `--vintage` switch.
 
@@ -63,7 +63,7 @@ For NEC PDTF, `--pacing {auto,balanced,fast,conservative}` controls fragment siz
 
 **Directory Layout & In-Place Editing** (edit files directly in the backup directory and re-run `prepare-restore`; **there is no separate `build` step**):
 * **NEC Backups**: Expose editable `bss.bin`, `eeprom.bin`, `home.tar`, `data.tar`, and (on 5-object handsets) `contents3.tar`.
-* **Panasonic Backups**: Expose an editable `files/` tree alongside `eeprom.bin` and `no_clear_bss.bin`.
+* **Panasonic Backups**: Expose an editable `files/` tree alongside `eeprom.bin` and `no_clear_bss.bin` (if OS symlinks are unavailable, such as on Windows, symlinks are stored in `symlinks.json` and restored transparently by `prepare-restore`).
 
 ---
 
@@ -161,6 +161,13 @@ python3 MoapLTool.py nec nand --vid VID --pid PID --start-block 0 --blocks 64 --
 python3 MoapLTool.py panasonic readnand --vid VID --pid PID --address ADDRESS_HEX --length LENGTH_HEX
 python3 MoapLTool.py panasonic ramdump --vid VID --pid PID --address ADDRESS_HEX --length LENGTH_HEX --output ram.bin
 python3 MoapLTool.py panasonic dump --vid VID --pid PID emmc-dump --start-lba 0 --sectors 16 --output emmc.bin
+```
+
+**Panasonic Multi Bank OneNAND**
+```bash
+python3 MoapLTool.py panasonic readnand --vid VID --pid PID --volume 0 --full --output dumps/vol0.bin
+python3 MoapLTool.py panasonic readnand --vid VID --pid PID --volume 1 --full --output dumps/vol1.bin
+python3 MoapLTool.py panasonic readnand --vid VID --pid PID --volume 1 --address 920000 --length 5e0000 --output dumps/root.bin --oob dumps/root.oob --interval 0
 ```
 
 ---
