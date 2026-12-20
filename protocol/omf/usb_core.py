@@ -435,6 +435,7 @@ def write_bulk(dev, candidate, raw, timeout, log, purpose):
 class CPReceiver:
     def __init__(self, dev, candidate, args, log, result):
         self.dev, self.candidate, self.args, self.log, self.result = dev, candidate, args, log, result
+        self.in_volume = False
         self.size = None
         self.data = bytearray()
         self.fragments = 0
@@ -459,34 +460,45 @@ class CPReceiver:
                 raise OMFTransportError(f"device rejected CP export: FE/{cmd:02x} {payload.hex()}")
             return
         if cmd == 9:
-            if self.size is not None or len(payload) != 4:
+            if self.in_volume or len(payload) not in (0, 4):
                 raise OMFTransportError("unexpected/duplicate CP length notification")
-            self.size = int.from_bytes(payload, "little")
-            if not 44 <= self.size <= 0x100400:
-                raise OMFTransportError(f"invalid CP length {self.size}")
+            if len(payload) == 4:
+                self.size = int.from_bytes(payload, "little")
+                if not 44 <= self.size <= 0x100400:
+                    raise OMFTransportError(f"invalid CP length {self.size}")
+            else:
+                self.size = None
+            self.in_volume = True
             self.data.clear()
             self.fragments = 0
             self.log.add("export_length", valid=True, length=self.size)
             write_bulk(self.dev, self.candidate, framed_omf_command(bytes([cor, 0x10, 0xFE, 9, 0, 0])),
                        self.args.timeout, self.log, "FE/09 accept CP length")
         elif cmd == 0x0B:
-            if self.size is None or not 1 <= len(payload) <= 2044 or len(self.data) + len(payload) > self.size:
+            max_size = 0x100400 if self.size is None else self.size
+            if not self.in_volume or not 1 <= len(payload) <= 2044 or len(self.data) + len(payload) > max_size:
                 raise OMFTransportError("CP fragment before length, empty/oversized, or exceeds declared length")
             self.data.extend(payload)
             self.fragments += 1
             if self.fragments % 64 == 0:
                 self.log.add("cp_progress", volume=len(self.volumes) + 1, received=len(self.data), expected=self.size)
         elif cmd == 0x0A:
-            if payload or self.size is None or len(self.data) != self.size:
+            if payload or not self.in_volume:
                 raise OMFTransportError(f"CP end length mismatch: {len(self.data)}/{self.size}")
+            if self.size is not None and len(self.data) != self.size:
+                raise OMFTransportError(f"CP end length mismatch: {len(self.data)}/{self.size}")
+            if self.size is None and not 44 <= len(self.data) <= 0x100400:
+                raise OMFTransportError(f"invalid CP length {len(self.data)}")
             if self.data[:2] != b"CP":
                 raise OMFTransportError("completed export object lacks CP signature")
+            actual_size = len(self.data)
             number = len(self.volumes) + 1
             name = f"cp-{number:04d}.bin"
             self.log.save(name, bytes(self.data))
-            self.volumes.append({"file": name, "size": self.size, "fragments": self.fragments,
+            self.volumes.append({"file": name, "size": actual_size, "fragments": self.fragments,
                                  "sha256": hashlib.sha256(self.data).hexdigest()})
             self.result["cp_volumes"] = self.volumes
+            self.in_volume = False
             self.size = None
             self.data.clear()
             if self.args.receive_cp == number:
@@ -499,7 +511,7 @@ class CPReceiver:
             write_bulk(self.dev, self.candidate, framed_omf_command(bytes([cor, 0x10, 0xFE, 0x0A, 0, 0])),
                        self.args.timeout, self.log, "FE/0A request next CP volume")
         elif cmd == 2:
-            if payload or self.size is not None:
+            if payload or self.in_volume:
                 raise OMFTransportError("whole-export marker arrived with incomplete CP object")
             self.done = True
             self.result["whole_export_complete"] = True
